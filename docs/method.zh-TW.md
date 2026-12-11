@@ -21,7 +21,7 @@
 | 7 | `colmap model_aligner` | 用相機中心擬合相似變換，把模型對齊回先驗模型的座標系 |
 | 8 | `prior_pose_refine.py restore-prior-poses` | 觀測數少於 `--min-obs`(預設 20)的影像，姿態還原成先驗姿態(見下方說明) |
 | 9 | `colmap image_undistorter` | 去畸變，輸出訓練資料集 |
-| 10 | `prior_pose_refine.py merge-points` | 把先驗點雲轉到模型座標，併入訓練資料集的初始點雲(`--init-points merge`,預設) |
+| 10 | `prior_pose_refine.py merge-points` | 把先驗點雲轉到模型座標，併入訓練資料集的初始點雲；先驗點有 track 時一併保留(`--init-points merge`,預設，見下文) |
 | 11 | `prior_pose_refine.py export-depth` | 將可用的 iPhone 與 Mid-360 量測融合到各張訓練照片的去畸變像素座標，並估計相機座標系中的表面法線 |
 
 ## 挑選匹配對(步驟 3)
@@ -68,6 +68,19 @@ BA 會讓整個模型一起漂移，但沒有 3D 點觀測的影像不受任何�
 
 - 門檻 20 的依據：前 7 份掃描裡，每張影像最少都有 96 個觀測，所以正常影像不會被誤判。
 - 只看觀測數，不看修正量大小。修正量大不一定是錯的：另一份掃描的 ARKit 有三段漂移到 25 cm,那是 BA 正確修正回來的。修正量大的影像只會在報告裡列出來。
+
+## 步驟 10 先驗點與它們的 track
+
+先驗點用先驗與模型相機中心之間的相似變換轉到資料集座標，id 接在 SfM 點之後。
+
+先驗模型可以替它的點附上 track:以 LiDAR 點來說，就是深度看得到它的影像。COLMAP 自己的工具把沒有 track 的點當成不存在：檢視器不顯示少於三張影像看到的點,`point_filtering` 會把它們移除，所以只有 LiDAR 量到的素面牆看起來是空的。因此 `merge-points --out-images` 會保留 track:
+
+- 資料集有該影像，且轉換後的點投影在畫面內、位於相機前方時，保留這筆觀測。keypoint 就是它在去畸變針孔影像上的投影，在 `images.bin` 中接在該影像原有的 SfM keypoint 之後。
+- 剩下不到兩張影像的點，以及沒有 track 的先驗模型的所有點，和以前一樣寫成空 track。
+- 這些 keypoint 是投影，不是影像上的量測。它們在最後一次 BA 之後才寫入，不影響姿態；不要再對資料集跑 BA 並把它們當成影像證據。
+- 只接受針孔相機，因為投影不考慮畸變；步驟 9 的資料集已去畸變。
+
+在一份 699 張影像的房間掃描上(先驗模型的 231,201 個 LiDAR 點中有 222,443 個帶 track),用先驗模型經 BA 後的複本做成替代資料集，這一步保留了 232,512 個先驗點的 track(688,886 筆觀測);COLMAP 4.2.1 的 `model_converter` 轉成 TXT 再轉回，`images.bin` 與 `points3D.bin` 逐位元相同。完整流程與帶這些 track 的 3DGS 訓練尚未量測。
 
 ## 訓練深度與法線（步驟 11）
 

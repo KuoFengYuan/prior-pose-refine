@@ -286,6 +286,93 @@ class HelperArgumentTests(unittest.TestCase):
             self.assertNotIn("Traceback", result.stderr)
 
 
+class MergePointsTests(unittest.TestCase):
+    """merge-points keeps the tracks of the prior points as keypoints of the model's images."""
+
+    def model(self, path, centers, keypoints=()):
+        """A pinhole model of frames at centers, looking down +z; the first image holds keypoints."""
+        write_prior(path, centers)
+        with (path / "images.bin").open("wb") as f:
+            f.write(struct.pack("<Q", len(centers)))
+            for i, center in enumerate(centers, 1):
+                own = keypoints if i == 1 else ()
+                f.write(struct.pack("<I7dI", 10 + i, 1, 0, 0, 0, *(-np.asarray(center, float)), 1))
+                f.write(f"frame_{i:05d}.jpg".encode() + b"\0" + struct.pack("<Q", len(own)))
+                for x, y, point in own:
+                    f.write(struct.pack("<2dq", x, y, point))
+
+    def merged(self, root, out_images=True):
+        centers = [(0, 0, 0), (0.5, 0, 0), (0, 0.5, 0), (9, 9, 9)]
+        prior, model = root / "prior", root / "model"
+        write_prior(prior, centers)
+        tracked = [(1, 0), (2, 0), (3, 0)]
+        with (prior / "points3D.bin").open("wb") as f:
+            f.write(struct.pack("<Q", 4))
+            for i, (point, track) in enumerate([((0.1, 0.05, 2), tracked), ((0, 0, 3), [(1, 1), (4, 0)]),
+                                                 ((0.2, 0, 2), []), ((5, 0, 2), [(1, 2), (2, 1)])], 1):
+                f.write(struct.pack("<Q3d3BdQ", i, *point, 10, 20, 30, 0, len(track)))
+                f.write(b"".join(struct.pack("<2i", *pair) for pair in track))
+        # The model: the prior's first three frames, twice as large and moved; one SfM point and keypoint.
+        self.model(model, [(2 * np.asarray(c) + [1, 2, 3]) for c in centers[:3]], keypoints=[(7.0, 8.0, 77)])
+        (model / "points3D.bin").write_bytes(struct.pack("<Q", 1)
+                                             + struct.pack("<Q3d3BdQ2i", 77, 1, 2, 7, 1, 2, 3, 0.5, 1, 11, 0))
+        args = SimpleNamespace(prior=str(prior), model=str(model), out=str(root / "points3D.bin"),
+                               out_images=str(root / "images.bin") if out_images else None)
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            ppr.cmd_merge_points(args)
+        return root, log.getvalue()
+
+    def test_tracks_follow_the_points_into_the_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, log = self.merged(Path(tmp))
+            self.assertIn("1 prior points keep their track (3 observations)", log)
+            records = ppr.point_records(root / "points3D.bin")
+            self.assertEqual(len(records), 5)
+            self.assertEqual(records[0], struct.pack("<Q3d3BdQ2i", 77, 1, 2, 7, 1, 2, 3, 0.5, 1, 11, 0))
+            ids = [struct.unpack_from("<Q", r, 0)[0] for r in records[1:]]
+            lengths = [struct.unpack_from("<Q", r, 43)[0] for r in records[1:]]
+            self.assertEqual(ids, [78, 79, 80, 81])
+            # One image left of a track, no track, and a point outside the images keep an empty track.
+            self.assertEqual(lengths, [3, 0, 0, 0])
+            np.testing.assert_allclose(struct.unpack_from("<3d", records[1], 8), [1.2, 2.1, 7], atol=1e-9)
+            self.assertEqual(struct.unpack_from("<6i", records[1], 51), (11, 1, 12, 0, 13, 0))
+            data = (root / "images.bin").read_bytes()
+            off, seen = 8, {}
+            for _ in range(struct.unpack_from("<Q", data, 0)[0]):
+                image_id = struct.unpack_from("<I", data, off)[0]
+                off = data.index(b"\0", off + 64) + 1
+                count = struct.unpack_from("<Q", data, off)[0]
+                seen[image_id] = [struct.unpack_from("<2dq", data, off + 8 + 24 * k) for k in range(count)]
+                off += 8 + 24 * count
+            self.assertEqual(off, len(data))
+            self.assertEqual(seen[11][0], (7.0, 8.0, 77))
+            # The mapped point is (0.2, 0.1, 4) from the first camera, (-0.8, 0.1, 4) from the second.
+            np.testing.assert_allclose(seen[11][1], (320 + 500 * 0.2 / 4, 240 + 500 * 0.1 / 4, 78), atol=1e-9)
+            np.testing.assert_allclose(seen[12][0], (320 - 500 * 0.8 / 4, 240 + 500 * 0.1 / 4, 78), atol=1e-9)
+            self.assertEqual([len(seen[i]) for i in (11, 12, 13)], [2, 1, 1])
+
+    def test_without_out_images_the_tracks_stay_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, log = self.merged(Path(tmp), out_images=False)
+            self.assertNotIn("keep their track", log)
+            self.assertFalse((root / "images.bin").exists())
+            records = ppr.point_records(root / "points3D.bin")
+            self.assertEqual([struct.unpack_from("<Q", r, 43)[0] for r in records[1:]], [0] * 4)
+
+    def test_distorted_model_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.merged(root)
+            (root / "model" / "cameras.bin").write_bytes(
+                struct.pack("<QiiQQ8d", 1, 1, 4, 640, 480, 500, 500, 320, 240, 0, 0, 0, 0))
+            args = SimpleNamespace(prior=str(root / "prior"), model=str(root / "model"), out=str(root / "p.bin"),
+                                   out_images=str(root / "i.bin"))
+            with self.assertRaises(SystemExit) as raised:
+                ppr.cmd_merge_points(args)
+            self.assertIn("pinhole", str(raised.exception))
+            self.assertFalse((root / "i.bin").exists())
+
+
 @unittest.skipUnless(importlib.util.find_spec("pycolmap"), "pycolmap is needed for COLMAP binary round-trip")
 class ColmapPoseTests(unittest.TestCase):
     def test_pose_update_round_trips_images_and_frames(self):

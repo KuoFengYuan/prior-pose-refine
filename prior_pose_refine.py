@@ -442,7 +442,9 @@ def cmd_merge_points(a):
 
     The prior points are in the prior frame. The model is aligned to it, but only up to the alignment's
     tolerance, so the points are mapped with the similarity between the prior and the model camera
-    centers. They get new ids and empty tracks.
+    centers. They get new ids. With --out-images, a prior point that has a track keeps it: each of its
+    images that the model holds observes the mapped point at its projection, and that keypoint is added
+    to the image in a.out_images. Without it, or without at least two such images, the track is empty.
     """
     prior = camera_centers(read_images(a.prior))
     model = camera_centers(read_images(a.model))
@@ -459,13 +461,69 @@ def cmd_merge_points(a):
     xyz = np.array([struct.unpack_from("<3d", p, 8) for p in prior_pts])
     xyz = (scale * (r @ xyz.T)).T + t
     next_id = max((struct.unpack_from("<Q", p, 0)[0] for p in sfm), default=0) + 1
-    added = [struct.pack("<Q3d3BdQ", next_id + i, *xyz[i], *struct.unpack_from("<3B", p, 32), 0.0, 0)
-             for i, p in enumerate(prior_pts)]
+    tracks, kept = [b""] * len(prior_pts), ""
+    if getattr(a, "out_images", None):
+        tracks, images, n_obs = prior_tracks(a, prior_pts, xyz, next_id)
+        Path(a.out_images).write_bytes(images)
+        kept = f" | {sum(1 for t in tracks if t)} prior points keep their track ({n_obs} observations) -> {a.out_images}"
+    added = [struct.pack("<Q3d3BdQ", next_id + i, *xyz[i], *struct.unpack_from("<3B", p, 32), 0.0, len(tracks[i]) // 8)
+             + tracks[i] for i, p in enumerate(prior_pts)]
     with open(a.out, "wb") as f:
         f.write(struct.pack("<Q", len(sfm) + len(added)))
         f.write(b"".join(sfm) + b"".join(added))
     print(f"{len(sfm)} SfM + {len(prior_pts)} prior points -> {a.out} | prior points mapped with scale {scale:.4f}, "
-          f"rotation {rotation_deg(r):.2f} deg; camera-center residual median {np.median(res) * 100:.1f} cm")
+          f"rotation {rotation_deg(r):.2f} deg; camera-center residual median {np.median(res) * 100:.1f} cm{kept}")
+
+
+def prior_tracks(a, prior_pts, xyz, next_id):
+    """Tracks of the prior points in a.model: (track bytes per point, the new images.bin, observations).
+
+    xyz are the prior points in the model frame and next_id the id of the first. An observation is kept
+    when the model holds the image and the point projects inside it, in front of the camera. The model's
+    cameras must be pinhole (the undistorted dataset): the projection ignores distortion. A keypoint is
+    the projection itself, not a measurement in the image, and follows the image's own keypoints.
+    """
+    cams = read_cameras(a.model)
+    if any(model not in ("PINHOLE", "SIMPLE_PINHOLE") for model, *_ in cams.values()):
+        sys.exit(f"merge-points: --out-images needs the pinhole cameras of an undistorted model, not {a.model}")
+    prior_names = {f["image_id"]: f["name"] for f in read_images(a.prior)}
+    model = {f["name"]: f for f in read_images(a.model)}
+    pairs = [np.frombuffer(p, "<i4", offset=51).reshape(-1, 2)[:, 0] for p in prior_pts]
+    lengths = np.array([len(t) for t in pairs])
+    point = np.repeat(np.arange(len(prior_pts)), lengths)
+    image = np.concatenate(pairs) if len(pairs) else np.empty(0, int)
+    uv, target, valid = np.zeros((len(point), 2)), np.zeros(len(point), np.int64), np.zeros(len(point), bool)
+    for image_id in np.unique(image):
+        frame = model.get(prior_names.get(int(image_id)))
+        if frame is None:
+            continue
+        rows = np.flatnonzero(image == image_id)
+        cam = (frame["R"] @ xyz[point[rows]].T).T + frame["t"]
+        name, width, height, params = cams[frame["camera_id"]]
+        fx, fy, cx, cy = pinhole(name, params)
+        z = np.where(cam[:, 2] > 1e-6, cam[:, 2], np.nan)
+        u, v = fx * cam[:, 0] / z + cx, fy * cam[:, 1] / z + cy
+        with np.errstate(invalid="ignore"):
+            valid[rows] = (u >= 0) & (v >= 0) & (u < width) & (v < height)
+        uv[rows, 0], uv[rows, 1], target[rows] = u, v, frame["image_id"]
+    valid &= (np.bincount(point[valid], minlength=len(prior_pts)) >= 2)[point]   # one image alone is no track
+    data = Path(a.model, "images.bin").read_bytes()
+    out, off, index = [data[:8]], 8, np.zeros(len(point), np.int64)
+    for _ in range(struct.unpack_from("<Q", data, 0)[0]):
+        image_id = struct.unpack_from("<I", data, off)[0]
+        end = data.index(b"\0", off + 64) + 1
+        n2d = struct.unpack_from("<Q", data, end)[0]
+        rows = np.flatnonzero(valid & (target == image_id))
+        index[rows] = n2d + np.arange(len(rows))
+        keypoints = np.zeros(len(rows), dtype=[("x", "<f8"), ("y", "<f8"), ("id", "<i8")])
+        keypoints["x"], keypoints["y"], keypoints["id"] = uv[rows, 0], uv[rows, 1], next_id + point[rows]
+        out += [data[off:end], struct.pack("<Q", n2d + len(rows)), data[end + 8:end + 8 + 24 * n2d], keypoints.tobytes()]
+        off = end + 8 + 24 * n2d
+    track = np.zeros(int(valid.sum()), dtype=[("image", "<i4"), ("index", "<i4")])
+    track["image"], track["index"] = target[valid], index[valid]
+    ends = np.cumsum(np.bincount(point[valid], minlength=len(prior_pts)))
+    raw = track.tobytes()
+    return [raw[8 * (ends[i - 1] if i else 0):8 * ends[i]] for i in range(len(prior_pts))], b"".join(out), int(valid.sum())
 
 
 def cmd_export_depth(a):
@@ -539,6 +597,7 @@ def main():
     p.add_argument("--min-obs", type=nonnegative_int, default=20); p.add_argument("--flag-cm", type=positive_float, default=10.0)
     p.set_defaults(fn=cmd_report_agreement)
     p = sub.add_parser("merge-points"); p.add_argument("--prior", required=True, help=prior_help)
+    p.add_argument("--out-images", help="images.bin to write with the keypoints of the prior points that have a track")
     p.add_argument("--model", required=True); p.add_argument("--out", required=True)
     p.set_defaults(fn=cmd_merge_points)
     p = sub.add_parser("export-depth", help="export registered metric depth and camera normals for a training dataset")

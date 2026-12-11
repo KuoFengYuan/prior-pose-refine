@@ -185,7 +185,7 @@ To train with both maps, enable depth and normal supervision in LichtFeld. Nonze
 ```
 
 - `--max-cap 1000000` caps the number of Gaussians at 1M, the setting used for all results above; adjust it to your GPU memory (LichtFeld's default is 5M).
-- **Initial point cloud:** `dataset/sparse/0/points3D.bin` holds the SfM points plus the LiDAR points, mapped into the model with the similarity between the camera centers. On two scans, compared with SfM points only, PSNR was unchanged (−0.03 / +0.02 dB), LPIPS improved, and floaters in the room dropped by 41% / 67%. LiDAR points alone lost about 1.4 dB. Add `--init-points sfm` for SfM points only.
+- **Initial point cloud:** `dataset/sparse/0/points3D.bin` holds the SfM points plus the LiDAR points, mapped into the model with the similarity between the camera centers. On two scans, compared with SfM points only, PSNR was unchanged (−0.03 / +0.02 dB), LPIPS improved, and floaters in the room dropped by 41% / 67%. LiDAR points alone lost about 1.4 dB. Add `--init-points sfm` for SfM points only. Prior points that carry a track in the prior model keep it: `dataset/sparse/0/images.bin` lists them as keypoints at their projections, so COLMAP tools that skip points without a track (its viewer, `point_filtering`) keep the prior points too. See [the method](docs/method.md#step-10-prior-points-and-their-tracks).
 
 To measure quality on held-out images:
 
