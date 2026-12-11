@@ -21,7 +21,7 @@ Before removing an existing output or starting a stage, the pipeline checks opti
 | 7 | `colmap model_aligner` | aligns the model back to the prior frame with a similarity fitted to the camera centers |
 | 8 | `prior_pose_refine.py restore-prior-poses` | gives images with fewer than `--min-obs` observations (default 20) their prior pose (see below) |
 | 9 | `colmap image_undistorter` | undistorts the images and writes the training dataset |
-| 10 | `prior_pose_refine.py merge-points` | maps the prior points into the model and adds them to the dataset's initial point cloud (`--init-points merge`, the default) |
+| 10 | `prior_pose_refine.py merge-points` | maps the prior points into the model and adds them to the dataset's initial point cloud, with their tracks when the prior has them (`--init-points merge`, the default; see below) |
 | 11 | `prior_pose_refine.py export-depth` | Fuses available iPhone and Mid-360 measurements on each undistorted training image grid and estimates camera-space normals |
 
 ## Choosing matching pairs (step 3)
@@ -68,6 +68,19 @@ Bundle adjustment moves the whole model, but an image without any 3D-point obser
 
 - Why 20: on the 7 earlier scans, every image had at least 96 observations, so normal images are never reset.
 - Only the observation count decides, never the size of the correction. A large correction is not necessarily wrong: on another scan ARKit drifted by up to 25 cm in three stretches, and bundle adjustment corrected them. Large corrections are only listed in the report.
+
+## Step 10: prior points and their tracks
+
+The prior points are mapped into the dataset with the similarity between the prior and the model camera centers, and get new ids after the SfM points.
+
+A prior model can give its points tracks: for a LiDAR point, the images whose depth saw it. COLMAP's own tools treat a point without a track as no point. Its viewer hides points seen by fewer than three images, and `point_filtering` removes them, so a bare wall that only the LiDAR measured looks empty. `merge-points --out-images` therefore keeps the tracks:
+
+- An observation is kept when the dataset holds the image and the mapped point projects inside it, in front of the camera. The keypoint is that projection in the undistorted pinhole image, and it follows the image's own SfM keypoints in `images.bin`.
+- A point left with fewer than two images, and every point of a prior without tracks, gets an empty track as before.
+- The keypoints are projections, not measurements in the image. They are written after the last bundle adjustment, so they do not influence the poses. Do not run another bundle adjustment on the dataset expecting them to act as image evidence.
+- Only pinhole cameras are accepted, because the projection ignores distortion; the dataset of step 9 is undistorted.
+
+On a 699-image room scan whose prior gave 222,443 of its 231,201 LiDAR points a track, the step kept the track of 232,512 prior points (688,886 observations) in a stand-in dataset built from a bundle-adjusted copy of the prior, and a COLMAP 4.2.1 `model_converter` round trip through TXT reproduced `images.bin` and `points3D.bin` byte for byte. A full pipeline run and 3DGS training with these tracks have not been measured.
 
 ## Training depth and normals (step 11)
 

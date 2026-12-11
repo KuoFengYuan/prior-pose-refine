@@ -240,7 +240,7 @@ mv "$OUT"/dataset/sparse/*.bin "$OUT/dataset/sparse/0/"
 rm -rf "$OUT/dataset/stereo" "$OUT"/dataset/run-colmap-*.sh
 if [[ $INIT_POINTS == merge ]]; then
   stage merge_points "${TOOLS[@]}" merge-points --prior "$PRIOR" --model "$OUT/dataset/sparse/0" \
-    --out "$OUT/dataset/sparse/0/points3D.bin"
+    --out "$OUT/dataset/sparse/0/points3D.bin" --out-images "$OUT/dataset/sparse/0/images.bin"
 fi
 
 if (( EXPORT_DEPTH )) && [[ $IMAGES == "$(realpath -m -- "$SCAN/images")" ]]; then

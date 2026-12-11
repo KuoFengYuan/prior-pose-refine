@@ -185,7 +185,7 @@ OUT_DIR/
 ```
 
 - `--max-cap 1000000` 把高斯數上限設為 100 萬，上面所有結果都是用這個設定；可以依顯示卡記憶體調整(LichtFeld 預設是 500 萬)。
-- **初始點雲**:`dataset/sparse/0/points3D.bin` 是 SfM 點加上先驗點雲(用相機中心算出的相似變換轉到模型座標)。兩份掃描實測，和只用 SfM 點相比,PSNR 持平(−0.03 / +0.02 dB),LPIPS 都變好，房間內懸空的 floater 少 41% / 67%。只用 LiDAR 點則會少約 1.4 dB。要只用 SfM 點，加 `--init-points sfm`。
+- **初始點雲**:`dataset/sparse/0/points3D.bin` 是 SfM 點加上先驗點雲(用相機中心算出的相似變換轉到模型座標)。兩份掃描實測，和只用 SfM 點相比,PSNR 持平(−0.03 / +0.02 dB),LPIPS 都變好，房間內懸空的 floater 少 41% / 67%。只用 LiDAR 點則會少約 1.4 dB。要只用 SfM 點，加 `--init-points sfm`。先驗模型中帶有 track 的點會保留 track:`dataset/sparse/0/images.bin` 把它們列為投影位置上的 keypoint，因此會略過無 track 點的 COLMAP 工具(檢視器、`point_filtering`)也會留下先驗點。見[方法說明](docs/method.zh-TW.md#步驟-10-先驗點與它們的-track)。
 
 要用測試影像評估品質時:
 
